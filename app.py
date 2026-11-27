@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -28,6 +29,11 @@ DATASET_ROOT.mkdir(parents=True, exist_ok=True)
 SPLITS = ("train", "val", "test")
 for split_name in SPLITS:
     (DATASET_ROOT / split_name).mkdir(parents=True, exist_ok=True)
+# Clips saved by NailBiteMenu's personal Collect build around each alert. Reviewed on /review,
+# then moved whole into train or test (never split frame by frame: neighbors are near-duplicates).
+INBOX = DATASET_ROOT / "inbox"
+INBOX.mkdir(exist_ok=True)
+TEST_SHARE = 0.25
 
 ALLOWED_LABELS = {"biting", "not_biting"}
 CSV_HEADERS = ["filename", "label", "captured_at", "annotated_at"]
@@ -537,6 +543,115 @@ def serve_image(split: str, session_id: str, filename: str):
     session_dir = _ensure_session_dir(split, session_id)
     images_dir = session_dir / "images"
     return send_from_directory(images_dir, filename)
+
+
+def _clip_dir(clip_id: str) -> Path:
+    candidate = (INBOX / clip_id).resolve()
+    if candidate.parent != INBOX.resolve() or not (candidate / "images").is_dir():
+        abort(404)
+    return candidate
+
+
+def _read_csv(path: Path, key: str, value: str) -> Dict[str, str]:
+    if not path.exists():
+        return {}
+    with path.open(newline="") as f:
+        return {row[key]: row[value] for row in csv.DictReader(f)}
+
+
+def _write_annotations(clip: Path, labels: Dict[str, str]) -> None:
+    captured = _load_capture_log(clip)
+    now = datetime.utcnow().isoformat()
+    with (clip / "annotations.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
+        writer.writeheader()
+        for name, label in sorted(labels.items()):
+            writer.writerow({"filename": name, "label": label, "captured_at": captured.get(name, ""), "annotated_at": now})
+
+
+def _clip_state(clip: Path) -> Dict[str, object]:
+    meta_path = clip / "clip.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    frames = sorted(p.name for p in (clip / "images").glob("*.jpg"))
+    labels = {name: row["label"] for name, row in _load_annotations(clip).items()}
+    # One click in the menu bar said "not biting": every frame of a false alert is not biting.
+    if meta.get("verdict") == "not_biting" and not labels:
+        labels = {name: "not_biting" for name in frames}
+        _write_annotations(clip, labels)
+    scores = _read_csv(clip / "scores.csv", "filename", "score")
+    kind = meta.get("kind") or clip.name.split("_")[0]
+    created = meta.get("created_at")
+    when = datetime.strptime(clip.name.split("_", 1)[1], "%Y%m%d_%H%M%S") if "_" in clip.name else None
+    return {
+        "id": clip.name,
+        "kind": kind,
+        "app": meta.get("app"),
+        "verdict": meta.get("verdict"),
+        "threshold": meta.get("threshold", 0.75),
+        "when": when.strftime("%a %b %-d, %H:%M") if when else (created or ""),
+        "frames": [
+            {"name": n, "score": float(scores[n]) if n in scores else None, "label": labels.get(n)}
+            for n in frames
+        ],
+        "ready": bool(frames) and all(n in labels for n in frames),
+    }
+
+
+def _next_split() -> str:
+    """Keep about a quarter of the alert clips in test, so evaluation sees clips training didn't."""
+    counts = {s: sum(1 for p in (DATASET_ROOT / s).glob("*") if p.name.split("_")[0] in ("alert", "missed")) for s in ("train", "test")}
+    total = counts["train"] + counts["test"]
+    return "test" if counts["test"] < TEST_SHARE * (total + 1) else "train"
+
+
+def _file_clip(clip: Path, split: str) -> str:
+    shutil.move(str(clip), str(DATASET_ROOT / split / clip.name))
+    return split
+
+
+@app.get("/review")
+def review_view():
+    clips = [_clip_state(p) for p in sorted(INBOX.iterdir(), reverse=True) if (p / "images").is_dir()]
+    return render_template("review.html", clips_json=json.dumps(clips), test_share=int(TEST_SHARE * 100))
+
+
+@app.post("/review/<clip_id>/labels")
+def review_labels(clip_id: str):
+    clip = _clip_dir(clip_id)
+    data = request.get_json(force=True, silent=True) or {}
+    frames = {p.name for p in (clip / "images").glob("*.jpg")}
+    labels = {n: l for n, l in (data.get("labels") or {}).items() if n in frames and l in ALLOWED_LABELS}
+    _write_annotations(clip, labels)
+    return jsonify(_clip_state(clip))
+
+
+@app.post("/review/<clip_id>/file")
+def review_file(clip_id: str):
+    clip = _clip_dir(clip_id)
+    split = (request.get_json(force=True, silent=True) or {}).get("split") or _next_split()
+    if split not in ("train", "test") or not _clip_state(clip)["ready"]:
+        return jsonify({"error": "Label every frame first."}), 400
+    return jsonify({"split": _file_clip(clip, split)})
+
+
+@app.post("/review/file-ready")
+def review_file_ready():
+    filed = {"train": 0, "test": 0}
+    for clip in sorted(INBOX.iterdir()):
+        if (clip / "images").is_dir() and _clip_state(clip)["ready"]:
+            filed[_file_clip(clip, _next_split())] += 1
+    return jsonify(filed)
+
+
+@app.post("/review/<clip_id>/delete")
+def review_delete(clip_id: str):
+    shutil.rmtree(_clip_dir(clip_id))
+    return jsonify({"status": "deleted"})
+
+
+@app.get("/inbox/<clip_id>/<path:filename>")
+def serve_clip_image(clip_id: str, filename: str):
+    return send_from_directory(_clip_dir(clip_id) / "images", filename)
 
 
 def main() -> None:

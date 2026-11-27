@@ -1,0 +1,266 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card wide review">
+  <div class="card-header">
+    <div>
+      <p class="eyebrow" id="inbox-meta"></p>
+      <h1>Review</h1>
+    </div>
+    <div class="button-set">
+      <span class="helper-text review-split-note">About {{ test_share }}% go to test</span>
+      <button class="primary" id="file-ready" type="button"></button>
+    </div>
+  </div>
+
+  <p class="helper-text" id="empty" hidden>No clips yet. Alerts from NailBiteMenu’s Collect build land here.</p>
+
+  <div class="focus" id="focus" hidden>
+    <div class="focus-frame">
+      <img id="frame" alt="" />
+      <span class="frame-label" id="frame-label"></span>
+    </div>
+    <aside class="focus-side">
+      <div>
+        <p class="eyebrow" id="clip-kind"></p>
+        <h2 id="clip-title"></h2>
+        <p class="helper-text" id="clip-app"></p>
+      </div>
+      <dl class="frame-facts">
+        <div><dt>Frame</dt><dd id="frame-pos"></dd></div>
+        <div><dt>Model score</dt><dd id="frame-score"></dd></div>
+      </dl>
+      <div class="label-buttons">
+        <button type="button" class="label-btn biting" data-label="biting">Biting <kbd>B</kbd></button>
+        <button type="button" class="label-btn" data-label="not_biting">Not biting <kbd>N</kbd></button>
+      </div>
+      <div class="bulk">
+        <button type="button" class="secondary" id="all-not">All not biting <kbd>⇧N</kbd></button>
+        <button type="button" class="secondary" id="suggest">Fill from scores <kbd>S</kbd></button>
+      </div>
+      <div class="file-row">
+        <button type="button" class="primary" data-split="train">Add to train</button>
+        <button type="button" class="secondary" data-split="test">Add to test</button>
+        <button type="button" class="ghost" id="delete">Delete</button>
+      </div>
+    </aside>
+
+    <div class="strip" id="strip" role="listbox" aria-label="Frames"></div>
+    <p class="strip-legend"><span class="key biting"></span>Biting <span class="key not"></span>Not biting <span class="key none"></span>Unlabeled <span class="legend-sep">·</span> Bars are the model’s score, the line is the alert threshold · <kbd>←</kbd><kbd>→</kbd> frames <kbd>↑</kbd><kbd>↓</kbd> clips</p>
+  </div>
+
+  <ol class="clip-list" id="clip-list"></ol>
+</section>
+
+<style>
+  .review kbd { font: 500 11px var(--mono); color: inherit; opacity: 0.6; margin-left: 4px; }
+  .review-split-note { margin: 0; font-size: 13px; }
+  .focus { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 24px; margin-bottom: 32px; }
+  .focus-frame { position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden; background: #000; }
+  .focus-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .frame-label { position: absolute; top: 12px; left: 12px; height: 24px; padding: 0 10px; border-radius: 12px; display: inline-flex; align-items: center; font: 500 12px var(--font); background: rgb(0 0 0 / 0.55); color: #fff; }
+  .frame-label.biting { background: var(--signal); }
+  .focus-side { display: flex; flex-direction: column; gap: 20px; }
+  .focus-side h2 { font-size: 20px; margin-top: 2px; }
+  .focus-side .helper-text { margin-top: 2px; }
+  .frame-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0; }
+  .frame-facts dt { font-size: 12px; color: var(--muted); }
+  .frame-facts dd { margin: 0; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .frame-facts dd.over { color: var(--signal-text); }
+  .label-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .label-btn { height: 44px; background: var(--raised); color: var(--text); }
+  .label-btn:hover { background: color-mix(in srgb, var(--raised) 88%, var(--text)); }
+  .label-btn.is-active { background: var(--text); color: var(--on-ink); box-shadow: none; }
+  .label-btn.biting.is-active { background: var(--signal); color: #fff; }
+  .bulk { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .bulk button { padding: 0 8px; font-size: 13px; }
+  .file-row { display: flex; gap: 8px; margin-top: auto; padding-top: 16px; border-top: 1px solid var(--border); }
+  .file-row .ghost { margin-left: auto; }
+
+  .strip { grid-column: 1 / -1; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px; }
+  .cell { display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 0; height: auto; border-radius: 6px; background: none; cursor: pointer; }
+  .cell img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; display: block; opacity: 0.75; }
+  .cell.is-current img { opacity: 1; outline: 2px solid var(--text); outline-offset: 1px; }
+  .cell .bar { position: relative; height: 32px; background: var(--raised); border-radius: 3px; }
+  .cell .bar i { position: absolute; left: 0; right: 0; bottom: 0; background: var(--muted); border-radius: 3px; }
+  .cell .bar i.over { background: var(--signal); }
+  .cell .bar b { position: absolute; left: -2px; right: -2px; height: 1px; background: var(--text-2); }
+  .cell .lab { height: 4px; border-radius: 2px; border: 1px dashed var(--muted); }
+  .cell .lab.biting { background: var(--signal); border: none; }
+  .cell .lab.not_biting { background: var(--text-2); border: none; }
+  .strip-legend { grid-column: 1 / -1; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+  .strip-legend kbd { margin: 0 0 0 2px; }
+  .key { display: inline-block; width: 12px; height: 4px; border-radius: 2px; margin-left: 8px; }
+  .key:first-child { margin-left: 0; }
+  .key.biting { background: var(--signal); }
+  .key.not { background: var(--text-2); }
+  .key.none { border: 1px dashed var(--muted); }
+  .legend-sep { margin: 0 4px; }
+
+  .clip-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
+  .clip-row { display: grid; grid-template-columns: 96px 1fr 180px 140px; gap: 16px; align-items: center; padding: 8px; border-bottom: 1px solid var(--border); cursor: pointer; border-radius: 8px; }
+  .clip-row:hover { background: var(--bg); }
+  .clip-row.is-current { background: var(--raised); }
+  .clip-row img { width: 96px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; display: block; }
+  .clip-row .t { font-weight: 500; }
+  .clip-row .s { font-size: 12px; color: var(--muted); }
+  .mini { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px; }
+  .mini i { height: 6px; border-radius: 1px; border: 1px dashed var(--muted); }
+  .mini i.biting { background: var(--signal); border: none; }
+  .mini i.not_biting { background: var(--text-2); border: none; }
+  .status { font: 500 11px var(--mono); color: var(--muted); text-align: right; }
+  .status.ready { color: var(--text); }
+  @media (max-width: 900px) {
+    .focus { grid-template-columns: 1fr; }
+    .clip-row { grid-template-columns: 72px 1fr 100px; }
+    .clip-row .mini { display: none; }
+  }
+</style>
+
+<script>
+  const clips = {{ clips_json|safe }};
+  let ci = clips.findIndex((c) => !c.ready);
+  if (ci < 0) ci = 0;
+  let fi = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const kindName = { alert: "Alert", missed: "Missed bite" };
+  const labelName = { biting: "Biting", not_biting: "Not biting" };
+  const img = (clip, f) => `/inbox/${encodeURIComponent(clip.id)}/${encodeURIComponent(f.name)}`;
+  const labeled = (c) => c.frames.filter((f) => f.label).length;
+  const pct = (x) => (x == null ? "–" : Math.round(x * 100));
+
+  function statusText(c) {
+    if (c.ready) return c.frames.some((f) => f.label === "biting") ? "Ready · biting" : "Ready · not biting";
+    return `${labeled(c)} / ${c.frames.length} labeled`;
+  }
+
+  function renderHeader() {
+    const ready = clips.filter((c) => c.ready).length;
+    $("inbox-meta").textContent = `Inbox · ${clips.length} ${clips.length === 1 ? "clip" : "clips"} · ${clips.length - ready} to label`;
+    $("file-ready").textContent = ready ? `Add ${ready} ready to dataset` : "Nothing ready yet";
+    $("file-ready").disabled = !ready;
+    $("empty").hidden = clips.length > 0;
+    $("focus").hidden = clips.length === 0;
+  }
+
+  function renderList() {
+    $("clip-list").innerHTML = clips.map((c, i) => `
+      <li class="clip-row ${i === ci ? "is-current" : ""}" data-i="${i}">
+        ${c.frames.length ? `<img src="${img(c, c.frames[Math.floor(c.frames.length / 2)])}" alt="" loading="lazy">` : "<span></span>"}
+        <div><div class="t">${kindName[c.kind] || c.kind} · ${c.when}</div><div class="s">${c.app || "&nbsp;"}</div></div>
+        <div class="mini">${c.frames.map((f) => `<i class="${f.label || ""}"></i>`).join("")}</div>
+        <div class="status ${c.ready ? "ready" : ""}">${statusText(c)}</div>
+      </li>`).join("");
+  }
+
+  function renderStrip(c) {
+    $("strip").innerHTML = c.frames.map((f, i) => `
+      <button type="button" class="cell ${i === fi ? "is-current" : ""}" data-f="${i}" role="option" aria-selected="${i === fi}" aria-label="Frame ${i + 1}, ${labelName[f.label] || "unlabeled"}">
+        <img src="${img(c, f)}" alt="" loading="lazy">
+        <span class="bar">${f.score != null ? `<i class="${f.score >= c.threshold ? "over" : ""}" style="height:${Math.max(2, f.score * 100)}%"></i>` : ""}<b style="bottom:${c.threshold * 100}%"></b></span>
+        <span class="lab ${f.label || ""}"></span>
+      </button>`).join("");
+  }
+
+  function renderFocus() {
+    const c = clips[ci];
+    if (!c) return;
+    fi = Math.min(fi, c.frames.length - 1);
+    const f = c.frames[fi];
+    $("clip-kind").textContent = `${kindName[c.kind] || c.kind}${c.verdict ? " · you said " + labelName[c.verdict].toLowerCase() : ""}`;
+    $("clip-title").textContent = c.when;
+    $("clip-app").textContent = c.app || "";
+    $("frame").src = img(c, f);
+    $("frame-label").textContent = labelName[f.label] || "Unlabeled";
+    $("frame-label").className = `frame-label ${f.label || ""}`;
+    $("frame-pos").textContent = `${fi + 1} / ${c.frames.length}`;
+    $("frame-score").textContent = pct(f.score);
+    $("frame-score").className = f.score >= c.threshold ? "over" : "";
+    document.querySelectorAll(".label-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.label === f.label));
+    document.querySelectorAll("[data-split]").forEach((b) => (b.disabled = !c.ready));
+    renderStrip(c);
+  }
+
+  function render() { renderHeader(); renderList(); renderFocus(); }
+
+  async function post(url, body) {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || "Request failed");
+    return data;
+  }
+
+  async function saveLabels(c) {
+    const labels = Object.fromEntries(c.frames.filter((f) => f.label).map((f) => [f.name, f.label]));
+    Object.assign(c, await post(`/review/${encodeURIComponent(c.id)}/labels`, { labels }));
+    render();
+  }
+
+  function label(value) {
+    const c = clips[ci];
+    c.frames[fi].label = value;
+    const next = c.frames.findIndex((f, i) => i > fi && !f.label);
+    fi = next >= 0 ? next : Math.min(fi + 1, c.frames.length - 1);
+    saveLabels(c);
+  }
+
+  function labelAll(value) { const c = clips[ci]; c.frames.forEach((f) => (f.label = value)); saveLabels(c); }
+
+  // Frames the model scored over the threshold are probably biting; check them before filing.
+  function suggest() {
+    const c = clips[ci];
+    c.frames.forEach((f) => { if (!f.label && f.score != null) f.label = f.score >= c.threshold ? "biting" : "not_biting"; });
+    saveLabels(c);
+  }
+
+  function removeCurrent() {
+    clips.splice(ci, 1);
+    const next = clips.findIndex((c) => !c.ready);
+    ci = next >= 0 ? next : Math.min(ci, clips.length - 1);
+    fi = 0;
+    render();
+  }
+
+  async function file(split) {
+    try { await post(`/review/${encodeURIComponent(clips[ci].id)}/file`, { split }); removeCurrent(); }
+    catch (e) { alert(e.message); }
+  }
+
+  function go(clip, frame) {
+    if (clip !== ci) { ci = Math.max(0, Math.min(clips.length - 1, clip)); fi = 0; }
+    else fi = Math.max(0, Math.min(clips[ci].frames.length - 1, frame));
+    render();
+  }
+
+  document.querySelectorAll(".label-btn").forEach((b) => b.addEventListener("click", () => label(b.dataset.label)));
+  document.querySelectorAll("[data-split]").forEach((b) => b.addEventListener("click", () => file(b.dataset.split)));
+  $("all-not").addEventListener("click", () => labelAll("not_biting"));
+  $("suggest").addEventListener("click", suggest);
+  $("delete").addEventListener("click", async () => {
+    if (!confirm("Delete this clip and its frames? This can’t be undone.")) return;
+    await post(`/review/${encodeURIComponent(clips[ci].id)}/delete`);
+    removeCurrent();
+  });
+  $("file-ready").addEventListener("click", async () => {
+    const done = await post("/review/file-ready");
+    for (let i = clips.length - 1; i >= 0; i--) if (clips[i].ready) clips.splice(i, 1);
+    ci = 0; fi = 0; render();
+    $("inbox-meta").textContent += ` · added ${done.train} to train, ${done.test} to test`;
+  });
+  $("strip").addEventListener("click", (e) => { const b = e.target.closest(".cell"); if (b) go(ci, +b.dataset.f); });
+  $("clip-list").addEventListener("click", (e) => { const r = e.target.closest(".clip-row"); if (r) go(+r.dataset.i, 0); });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || !clips.length) return;
+    const k = e.key;
+    const map = {
+      ArrowLeft: () => go(ci, fi - 1), ArrowRight: () => go(ci, fi + 1),
+      ArrowUp: () => go(ci - 1, 0), ArrowDown: () => go(ci + 1, 0),
+      b: () => label("biting"), n: () => label("not_biting"), N: () => labelAll("not_biting"), s: () => suggest(),
+    };
+    if (map[k]) { e.preventDefault(); map[k](); }
+  });
+
+  render();
+</script>
+{% endblock %}
