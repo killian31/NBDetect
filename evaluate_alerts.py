@@ -27,7 +27,7 @@ from nbdetect.model import LABEL_TO_INDEX, build_model
 
 # Mirrors NailBiteMenu's MonitorViewModel / Episode.
 APP_FPS = 5.0
-APP_ALPHA = 0.40
+APP_ALPHA = 0.60
 EPISODE_GAP = 30.0  # seconds without a hit before the next hit is a new alert
 LABEL_SLACK = 5.0  # an alert within this many seconds of a biting frame counts as correct
 
