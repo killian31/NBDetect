@@ -80,6 +80,15 @@ def load_model_for_inference(model_path: Path, device: torch.device) -> torch.nn
     return model
 
 
+def play_alert_sound() -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(["osascript", "-e", "beep 3"], check=False)
+    except Exception as exc:
+        print(f"[warning] Failed to play alert sound: {exc}", file=sys.stderr)
+
+
 def trigger_alert(probability: float) -> None:
     if sys.platform != "darwin":
         print(
@@ -94,6 +103,7 @@ def trigger_alert(probability: float) -> None:
         'default button "I will stop" with icon stop'
     )
     try:
+        play_alert_sound()
         subprocess.run(
             [
                 "osascript",
