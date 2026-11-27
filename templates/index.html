@@ -3,8 +3,8 @@
 <section class="card wide capture-card">
   <div class="card-header">
     <div>
-      <p class="eyebrow">Realtime capture</p>
-      <h1>Create a new data session</h1>
+      <p class="eyebrow">Capture</p>
+      <h1>New session</h1>
     </div>
     <div class="status-pill {{ state.status }}">
       <span class="dot"></span>
@@ -14,15 +14,27 @@
   <form id="capture-form" class="form-grid">
     <label>
       <span>Session name</span>
-      <input type="text" name="sessionName" placeholder="e.g. desk-evening" required />
+      <input type="text" name="sessionName" id="session-name" placeholder="desk-evening" required />
+    </label>
+    <label>
+      <span>Label</span>
+      <select name="label" id="label-select">
+        <option value="">Annotate frame by frame later</option>
+        <option value="not_biting">Whole session: not biting</option>
+        <option value="biting">Whole session: biting</option>
+      </select>
     </label>
     <label>
       <span>Duration (minutes)</span>
-      <input type="number" name="durationMinutes" value="5" min="0.5" step="0.5" required />
+      <input type="number" name="durationMinutes" id="duration-input" value="2" min="0.5" step="0.5" required />
     </label>
     <label>
-      <span>Interval between shots (seconds)</span>
-      <input type="number" name="intervalSeconds" value="3" min="0.2" step="0.1" required />
+      <span>Seconds between frames</span>
+      <input type="number" name="intervalSeconds" value="1" min="0.2" step="0.1" required />
+    </label>
+    <label>
+      <span>Camera</span>
+      <input type="number" name="camera" id="camera-input" value="0" min="0" max="9" step="1" required />
     </label>
     <label>
       <span>Split</span>
@@ -35,9 +47,12 @@
     <button type="submit" class="primary">Start capture</button>
   </form>
   <p class="helper-text">
-    The capture runs in the background. Keep this server running and your webcam unobstructed.
+    Whole-session labels are saved as frames arrive, so those sessions need no annotating.
+    Only use "biting" when you bite for the entire session; otherwise annotate later.
+    Wrong camera in the preview? Cancel and try camera 1 (an iPhone with Continuity Camera can take 0).
   </p>
 </section>
+
 
 <div class="compact-grid">
   <section class="card status-card compact">
@@ -93,6 +108,36 @@
   </section>
 </div>
 
+<section class="card wide">
+  <div class="card-header">
+    <div>
+      <p class="eyebrow">Recording plan</p>
+      <h2>Look-alikes the model should ignore</h2>
+    </div>
+  </div>
+  <p class="helper-text">
+    Record each one twice: once into train, once into test. Do the gesture naturally and repeatedly,
+    the way you would at your desk. Use fills in the form.
+  </p>
+  <table class="scenario-table">
+    <thead>
+      <tr><th>Session</th><th>Label</th><th class="num">Train</th><th class="num">Test</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for sc in scenarios %}
+      <tr class="{{ 'is-complete' if sc.train and sc.test }}">
+        <td>{{ sc.title }}</td>
+        <td><span class="label-chip {{ 'biting' if sc.label == 'biting' }}">{{ {'not_biting': 'Not biting', 'biting': 'Biting'}.get(sc.label, 'Annotate later') }}</span></td>
+        <td class="num {{ 'done' if sc.train else 'todo' }}">{{ sc.train or '–' }}</td>
+        <td class="num {{ 'done' if sc.test else 'todo' }}">{{ sc.test or '–' }}</td>
+        <td><button type="button" class="ghost use-scenario" data-slug="{{ sc.slug }}" data-label="{{ sc.label or '' }}"
+              data-split="{{ 'test' if sc.train and not sc.test else 'train' }}">Use</button></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
 <script>
   const statePollUrl = "{{ url_for('status_endpoint') }}";
   const startUrl = "{{ url_for('start_endpoint') }}";
@@ -112,6 +157,23 @@
   const previewImg = document.getElementById("live-preview");
   const previewPlaceholder = document.getElementById("preview-placeholder");
   const splitSelect = document.getElementById("split-select");
+  const labelSelect = document.getElementById("label-select");
+  const nameInput = document.getElementById("session-name");
+  const durationInput = document.getElementById("duration-input");
+  let lastStatus = "{{ state.status }}";
+  const cameraInput = document.getElementById("camera-input");
+  try { cameraInput.value = localStorage.getItem("nbdetect.camera") ?? 0; } catch (e) {}
+
+  document.querySelectorAll(".use-scenario").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      nameInput.value = btn.dataset.slug;
+      labelSelect.value = btn.dataset.label;
+      splitSelect.value = btn.dataset.split;
+      durationInput.value = btn.dataset.slug === "normal-work" ? 5 : 2;
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      nameInput.focus();
+    });
+  });
   const initialSplit = "{{ state.split or '' }}";
   if (initialSplit && ["train", "val", "test"].includes(initialSplit)) {
     splitSelect.value = initialSplit;
@@ -135,6 +197,9 @@
     statusMessage.textContent = payload.message || "";
     cancelBtn.disabled = payload.status !== "running";
     togglePreview(payload.status === "running");
+    // Refresh the recording plan counts once a session finishes.
+    if (lastStatus === "running" && payload.status === "completed") location.reload();
+    lastStatus = payload.status;
   }
 
   async function pollStatus() {
@@ -155,6 +220,8 @@
     const payload = Object.fromEntries(formData.entries());
     payload.durationMinutes = Number(payload.durationMinutes);
     payload.intervalSeconds = Number(payload.intervalSeconds);
+    payload.camera = Number(payload.camera);
+    try { localStorage.setItem("nbdetect.camera", payload.camera); } catch (e) {}
     try {
       const response = await fetch(startUrl, {
         method: "POST",

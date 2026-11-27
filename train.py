@@ -15,7 +15,16 @@ from nbdetect.data import (
     create_transforms,
     load_split_records,
 )
+from evaluate_alerts import roc_auc
 from nbdetect.model import LABEL_TO_INDEX, build_model, load_checkpoint
+
+
+def default_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():  # Apple silicon GPU
+        return "mps"
+    return "cpu"
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,6 +45,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--image-size", type=int, default=224)
+    parser.add_argument(
+        "--crop-scale",
+        type=float,
+        default=1.0,
+        help="Random zoom/reframe augmentation: keep at least this share of the frame (1 = off).",
+    )
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument(
@@ -43,9 +58,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Freeze backbone and train classifier only.",
     )
-    parser.add_argument(
-        "--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu"
-    )
+    parser.add_argument("--device", type=str, default=default_device())
     parser.add_argument(
         "--use-wandb", action="store_true", help="Enable Weights & Biases logging."
     )
@@ -54,7 +67,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--export-onnx",
         action="store_true",
-        help="Export the best checkpoint to ONNX after training completes.",
+        help="Export the final model to ONNX after training completes.",
     )
     parser.add_argument(
         "--onnx-output", type=Path, default=None, help="Destination for ONNX model."
@@ -123,35 +136,22 @@ def create_loaders(
 
     class_weights = compute_class_weights(train_records) if args.class_balance else None
 
-    train_tf, eval_tf = create_transforms(image_size=args.image_size)
+    train_tf, eval_tf = create_transforms(image_size=args.image_size, crop_scale=args.crop_scale)
     train_ds = NailBitingDataset(train_records, transform=train_tf)
     val_ds = NailBitingDataset(val_records, transform=eval_tf)
     test_ds = NailBitingDataset(test_records, transform=eval_tf)
 
-    train_loader = DataLoader(
-        train_ds,
+    # pin_memory only helps CUDA; persistent workers skip re-spawning (slow on macOS) every epoch.
+    loader_kwargs = dict(
         batch_size=args.batch_size,
-        shuffle=True,
         num_workers=args.num_workers,
-        pin_memory=True,
+        pin_memory=args.device.startswith("cuda"),
+        persistent_workers=args.num_workers > 0,
         collate_fn=collate_with_padding,
     )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        collate_fn=collate_with_padding,
-    )
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        collate_fn=collate_with_padding,
-    )
+    train_loader = DataLoader(train_ds, shuffle=True, **loader_kwargs)
+    val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
+    test_loader = DataLoader(test_ds, shuffle=False, **loader_kwargs)
     return train_loader, val_loader, test_loader, class_weights
 
 
@@ -173,7 +173,7 @@ def init_wandb(args: argparse.Namespace):
     return run
 
 
-def export_best_checkpoint_to_onnx(
+def export_checkpoint_to_onnx(
     checkpoint_path: Path, export_path: Path, image_size: int
 ) -> None:
     if not checkpoint_path.exists():
@@ -181,7 +181,7 @@ def export_best_checkpoint_to_onnx(
         return
     export_path.parent.mkdir(parents=True, exist_ok=True)
     model = build_model(pretrained=False)
-    state = torch.load(checkpoint_path, map_location="cpu")
+    state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state_dict = state.get("model_state_dict", state)
     model.load_state_dict(state_dict)
     model.eval()
@@ -241,6 +241,7 @@ def evaluate(
     total_examples = 0
     preds_all: List[torch.Tensor] = []
     labels_all: List[torch.Tensor] = []
+    probs_all: List[float] = []
 
     for images, labels in loader:
         images = images.to(device, non_blocking=True)
@@ -252,6 +253,7 @@ def evaluate(
         total_loss += loss.item() * labels.size(0)
         total_correct += (preds == labels).sum().item()
         total_examples += labels.size(0)
+        probs_all += logits.softmax(1)[:, LABEL_TO_INDEX["biting"]].cpu().tolist()
         preds_all.append(preds.detach().cpu())
         labels_all.append(labels.detach().cpu())
 
@@ -285,6 +287,7 @@ def evaluate(
     accuracy = total_correct / total_examples if total_examples else 0.0
 
     return {
+        "roc_auc": roc_auc(probs_all, torch.cat(labels_all).tolist()) if labels_all else float("nan"),
         "loss": total_loss / total_examples if total_examples else 0.0,
         "accuracy": accuracy,
         "precision": precision,
@@ -317,6 +320,7 @@ def parse_milestones(arg_value: str) -> List[int]:
 def main() -> None:
     args = parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)  # ponytail: weights and shuffling only; MPS kernels aren't bit-exact
     device = torch.device(args.device)
 
     print(f"Using device: {device}")
@@ -351,10 +355,10 @@ def main() -> None:
 
     wandb_run = init_wandb(args)
 
-    best_val_fp = float("inf")
-    best_val_acc = 0.0
+    # The model is the final epoch, after the LR decay. Picking an epoch on val was unreliable:
+    # val has no look-alike gestures, every epoch scores ~0.99 AUC there, so the pick was noise.
     history = {"train": [], "val": []}
-    best_ckpt_path = args.output / "best_model.pt"
+    ckpt_path = args.output / "model.pt"
 
     epoch_start_time = None
     for epoch in range(1, args.epochs + 1):
@@ -380,7 +384,7 @@ def main() -> None:
             f"train_loss={train_stats['loss']:.4f} acc={train_stats['accuracy']:.3f} | "
             f"val_loss={val_stats['loss']:.4f} acc={val_stats['accuracy']:.3f} "
             f"prec={val_stats['precision']:.3f} rec={val_stats['recall']:.3f} f1={val_stats['f1']:.3f} "
-            f"fp={val_stats['false_positives']} | epoch_time={elapsed:.1f}s | eta={eta_formatted}"
+            f"fp={val_stats['false_positives']} auc={val_stats['roc_auc']:.4f} | epoch_time={elapsed:.1f}s | eta={eta_formatted}"
         )
 
         if wandb_run:
@@ -402,59 +406,17 @@ def main() -> None:
                 }
             )
 
-        epoch_ckpt_path = args.output / f"epoch_{epoch:02d}.pt"
         torch.save(
             {
                 "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
                 "epoch": epoch,
                 "val_metrics": val_stats,
                 "args": vars(args),
             },
-            epoch_ckpt_path,
+            ckpt_path,
         )
 
-        if val_stats["false_positives"] < best_val_fp or (
-            val_stats["false_positives"] == best_val_fp
-            and val_stats["accuracy"] >= best_val_acc
-        ):
-            best_val_fp = val_stats["false_positives"]
-            best_val_acc = val_stats["accuracy"]
-            torch.save(
-                {
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "epoch": epoch,
-                    "val_metrics": val_stats,
-                    "args": vars(args),
-                },
-                best_ckpt_path,
-            )
-            print(
-                f"      Saved new best checkpoint to {best_ckpt_path} (val_fp={best_val_fp}, acc={best_val_acc:.3f})"
-            )
-            if wandb_run:
-                wandb_run.log(
-                    {
-                        "best/val_loss": val_stats["loss"],
-                        "best/val_accuracy": best_val_acc,
-                        "best/val_precision": val_stats["precision"],
-                        "best/val_recall": val_stats["recall"],
-                        "best/val_f1": val_stats["f1"],
-                        "best/val_false_positives": val_stats["false_positives"],
-                        "best/val_false_negatives": val_stats["false_negatives"],
-                        "best/val_false_positive_rate": val_stats[
-                            "false_positive_rate"
-                        ],
-                        "best/val_false_negative_rate": val_stats[
-                            "false_negative_rate"
-                        ],
-                        "best_epoch": epoch,
-                    }
-                )
-
-    print(f"Training complete. Best validation accuracy: {best_val_acc:.3f}")
-
+    print(f"Training complete. Saved {ckpt_path} (epoch {args.epochs})")
     test_stats = evaluate(model, test_loader, criterion, device)
     history["test"] = test_stats
 
@@ -462,7 +424,7 @@ def main() -> None:
         "Test set performance | "
         f"loss={test_stats['loss']:.4f} acc={test_stats['accuracy']:.3f} "
         f"prec={test_stats['precision']:.3f} rec={test_stats['recall']:.3f} "
-        f"f1={test_stats['f1']:.3f} fp={test_stats['false_positives']}"
+        f"f1={test_stats['f1']:.3f} fp={test_stats['false_positives']} auc={test_stats['roc_auc']:.4f}"
     )
 
     if wandb_run:
@@ -474,6 +436,7 @@ def main() -> None:
                 "test/recall": test_stats["recall"],
                 "test/f1": test_stats["f1"],
                 "test/false_positives": test_stats["false_positives"],
+                "test/roc_auc": test_stats["roc_auc"],
             }
         )
 
@@ -482,13 +445,8 @@ def main() -> None:
     print(f"Metrics log saved to {metrics_path}")
 
     if args.export_onnx:
-        best_export_path = args.onnx_output or args.output / "best_model.onnx"
-        last_export_path = args.onnx_output or args.output / "last_model.onnx"
-        export_best_checkpoint_to_onnx(
-            best_ckpt_path, best_export_path, args.image_size
-        )
-        export_best_checkpoint_to_onnx(
-            epoch_ckpt_path, last_export_path, args.image_size
+        export_checkpoint_to_onnx(
+            ckpt_path, args.onnx_output or args.output / "model.onnx", args.image_size
         )
 
     if wandb_run:

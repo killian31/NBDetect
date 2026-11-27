@@ -32,6 +32,25 @@ for split_name in SPLITS:
 ALLOWED_LABELS = {"biting", "not_biting"}
 CSV_HEADERS = ["filename", "label", "captured_at", "annotated_at"]
 
+# Checked on 2026-11-27 and left out because the model already ignores them:
+# drinking from a bottle, phone at your ear, adjusting glasses.
+# Sessions worth recording to teach the model what is NOT biting. Each one is recorded twice,
+# once into train and once into test, so the test set measures what training didn't see.
+# (slug, title, label written while capturing; None = annotate frame by frame afterwards)
+SCENARIOS = [
+    ("vaping", "Vaping", "not_biting"),
+    ("drinking-cup", "Drinking from a cup", "not_biting"),
+    ("eating", "Eating a snack", "not_biting"),
+    ("chin-on-hand", "Chin resting on your hand", "not_biting"),
+    ("touching-lips", "Touching lips or face", "not_biting"),
+    ("pen-in-mouth", "Pen or pencil in your mouth", "not_biting"),
+    ("scratching-nose", "Scratching your nose", "not_biting"),
+    ("yawning", "Yawning, hand over mouth", "not_biting"),
+    ("normal-work", "Normal work, no biting (5 min)", "not_biting"),
+    # Biting the existing data doesn't cover: other hand, other angle or light, other seat.
+    ("biting-new-place", "Biting in a new setting", None),
+]
+
 STATE_LOCK = threading.Lock()
 PREVIEW_LOCK = threading.Lock()
 LATEST_PREVIEW: Optional[bytes] = None
@@ -44,6 +63,7 @@ CAPTURE_STATE: Dict[str, Optional[object]] = {
     "started_at": None,
     "captured": 0,
     "message": "",
+    "label": None,
     "stop_event": None,
     "thread": None,
 }
@@ -84,6 +104,7 @@ def _public_state() -> Dict[str, object]:
         "progress": progress,
         "remaining": remaining,
         "duration": state_copy["duration"],
+        "label": state_copy.get("label"),
     }
 
 
@@ -104,6 +125,8 @@ def start_capture(
     duration_minutes: float,
     interval_seconds: float,
     split: str,
+    label: Optional[str] = None,
+    camera: int = 0,
 ) -> str:
     if interval_seconds <= 0:
         raise ValueError("Interval must be greater than zero.")
@@ -113,6 +136,8 @@ def start_capture(
 
     if split not in SPLITS:
         raise ValueError(f"Split must be one of {', '.join(SPLITS)}")
+    if label is not None and label not in ALLOWED_LABELS:
+        raise ValueError(f"Label must be one of {', '.join(sorted(ALLOWED_LABELS))}")
 
     session_slug = slugify(session_name or "session")
     session_id = f"{session_slug}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -142,11 +167,12 @@ def start_capture(
                 "started_at": time.time(),
                 "captured": 0,
                 "message": "Capturing...",
+                "label": label,
                 "stop_event": stop_event,
             }
         )
 
-    worker_args = (session_dir, duration_seconds, interval_seconds, stop_event)
+    worker_args = (session_dir, duration_seconds, interval_seconds, stop_event, label, camera)
     thread = threading.Thread(target=capture_worker, args=worker_args, daemon=True)
     _set_state(thread=thread)
     thread.start()
@@ -158,15 +184,22 @@ def capture_worker(
     duration_seconds: float,
     interval_seconds: float,
     stop_event: threading.Event,
+    label: Optional[str] = None,
+    camera: int = 0,
 ) -> None:
     images_dir = session_dir / "images"
     captures_log = session_dir / "captures.csv"
-    cap = cv2.VideoCapture(0)
+    annotations_path = session_dir / "annotations.csv"
+    # Index order is macOS's: with Continuity Camera an iPhone can take 0, so it's selectable.
+    cap = cv2.VideoCapture(camera)
+    # Same 16:9 frames as the existing dataset and NailBiteMenu's camera preset.
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
     if not cap.isOpened():
         _set_state(
             status="failed",
-            message="Unable to access the default camera.",
+            message=f"Unable to open camera {camera}.",
             thread=None,
             stop_event=None,
         )
@@ -175,6 +208,16 @@ def capture_worker(
 
     end_time = time.time() + duration_seconds
     shot_idx = 0
+    # A whole-session label is written as frames arrive, so the session needs no annotating.
+    ann_file = None
+    ann_writer = None
+    if label:
+        is_new = not annotations_path.exists()
+        ann_file = annotations_path.open("a", newline="")
+        ann_writer = csv.DictWriter(ann_file, fieldnames=CSV_HEADERS)
+        if is_new:
+            ann_writer.writeheader()
+
     with captures_log.open("a", newline="") as log_file:
         capture_writer = csv.DictWriter(
             log_file, fieldnames=["filename", "captured_at"]
@@ -198,6 +241,16 @@ def capture_worker(
                     {"filename": filename, "captured_at": timestamp.isoformat()}
                 )
                 log_file.flush()
+                if ann_writer:
+                    ann_writer.writerow(
+                        {
+                            "filename": filename,
+                            "label": label,
+                            "captured_at": timestamp.isoformat(),
+                            "annotated_at": timestamp.isoformat(),
+                        }
+                    )
+                    ann_file.flush()
                 shot_idx += 1
                 _set_state(captured=shot_idx)
 
@@ -209,6 +262,8 @@ def capture_worker(
                 remaining_interval -= chunk
 
     cap.release()
+    if ann_file:
+        ann_file.close()
 
     if stop_event.is_set():
         _set_state(
@@ -356,9 +411,31 @@ def _append_annotation(session_dir: Path, filename: str, label: str) -> None:
         )
 
 
+def scenario_progress() -> List[Dict[str, object]]:
+    """Which suggested sessions already exist in train and in test."""
+    names = {
+        split: [p.name for p in (DATASET_ROOT / split).iterdir() if p.is_dir()]
+        for split in SPLITS
+    }
+    return [
+        {
+            "slug": slug,
+            "title": title,
+            "label": label,
+            **{
+                split: sum(n.startswith(slug + "_") for n in names[split])
+                for split in SPLITS
+            },
+        }
+        for slug, title, label in SCENARIOS
+    ]
+
+
 @app.get("/")
 def index() -> str:
-    return render_template("index.html", state=_public_state())
+    return render_template(
+        "index.html", state=_public_state(), scenarios=scenario_progress()
+    )
 
 
 @app.post("/start")
@@ -369,7 +446,9 @@ def start_endpoint():
         duration = float(data.get("durationMinutes", 5))
         interval = float(data.get("intervalSeconds", 5))
         split = data.get("splitName", "train")
-        session_id = start_capture(session_name, duration, interval, split)
+        label = data.get("label") or None
+        camera = int(data.get("camera", 0))
+        session_id = start_capture(session_name, duration, interval, split, label, camera)
     except (ValueError, RuntimeError) as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify({"status": "ok", "sessionId": session_id, "split": split})
@@ -461,7 +540,7 @@ def serve_image(split: str, session_id: str, filename: str):
 
 
 def main() -> None:
-    app.run(host="0.0.0.0", port=5009, debug=False)
+    app.run(host="127.0.0.1", port=5009, debug=False)  # camera control: never expose on the LAN
 
 
 if __name__ == "__main__":

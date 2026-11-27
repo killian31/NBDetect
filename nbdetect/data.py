@@ -30,29 +30,38 @@ def load_split_records(dataset_root: Path, split: str) -> List[Record]:
         images_dir = session_dir / "images"
         if not annotations_csv.exists() or not images_dir.exists():
             continue
+        # The annotator appends a row on every (re)label, so the last row per frame wins.
+        labels = {}
         with annotations_csv.open("r", newline="") as csv_file:
-            reader = csv.DictReader(csv_file)
-            for row in reader:
-                label = row.get("label")
-                filename = row.get("filename")
-                if label not in LABEL_TO_INDEX or not filename:
-                    continue
-                image_path = images_dir / filename
-                if image_path.exists():
-                    records.append(Record(image_path=image_path, label=label))
+            for row in csv.DictReader(csv_file):
+                if row.get("label") in LABEL_TO_INDEX and row.get("filename"):
+                    labels[row["filename"]] = row["label"]
+        for filename, label in labels.items():
+            image_path = images_dir / filename
+            if image_path.exists():
+                records.append(Record(image_path=image_path, label=label))
     if not records:
         raise RuntimeError(f"No annotated samples found in {split_dir}.")
     return records
 
 
-def create_transforms(image_size: int = 224):
+def create_transforms(image_size: int = 224, crop_scale: float = 1.0):
+    """crop_scale < 1 adds random zoom/reframing (keeps a crop of at least that share of the
+    frame), so the model leans less on how a particular camera frames you."""
     if image_size <= 0:
         raise ValueError("image_size must be positive.")
 
     normalize = v2.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    # Training frames are 16:9 (1280x720); Resize(short side) keeps that, so does the crop.
+    size_16x9 = (image_size, int(image_size * 1280 / 720))
+    resize = (
+        v2.RandomResizedCrop(size_16x9, scale=(crop_scale, 1.0), ratio=(16 / 9 * 0.9, 16 / 9 * 1.1), antialias=True)
+        if crop_scale < 1.0
+        else v2.Resize(image_size)
+    )
     train_tf = v2.Compose(
         [
-            v2.Resize(image_size),
+            resize,
             v2.RandomHorizontalFlip(p=0.5),
             v2.RandomApply(
                 [
