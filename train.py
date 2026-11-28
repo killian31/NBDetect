@@ -51,6 +51,8 @@ def parse_args() -> argparse.Namespace:
         default=1.0,
         help="Random zoom/reframe augmentation: keep at least this share of the frame (1 = off).",
     )
+    parser.add_argument("--zoom-out", type=float, default=1.0, help="Random zoom-out up to this canvas factor (1 = off).")
+    parser.add_argument("--train-on-val", action="store_true", help="Also train on val (val metrics become in-sample).")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument(
@@ -133,10 +135,12 @@ def create_loaders(
     train_records = load_split_records(args.dataset, "train")
     val_records = load_split_records(args.dataset, "val")
     test_records = load_split_records(args.dataset, "test")
+    if args.train_on_val:  # the final epoch is kept, so val picks nothing; its log becomes in-sample
+        train_records = train_records + val_records
 
     class_weights = compute_class_weights(train_records) if args.class_balance else None
 
-    train_tf, eval_tf = create_transforms(image_size=args.image_size, crop_scale=args.crop_scale)
+    train_tf, eval_tf = create_transforms(image_size=args.image_size, crop_scale=args.crop_scale, zoom_out=args.zoom_out)
     train_ds = NailBitingDataset(train_records, transform=train_tf)
     val_ds = NailBitingDataset(val_records, transform=eval_tf)
     test_ds = NailBitingDataset(test_records, transform=eval_tf)

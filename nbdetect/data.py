@@ -45,7 +45,7 @@ def load_split_records(dataset_root: Path, split: str) -> List[Record]:
     return records
 
 
-def create_transforms(image_size: int = 224, crop_scale: float = 1.0):
+def create_transforms(image_size: int = 224, crop_scale: float = 1.0, zoom_out: float = 1.0):
     """crop_scale < 1 adds random zoom/reframing (keeps a crop of at least that share of the
     frame), so the model leans less on how a particular camera frames you."""
     if image_size <= 0:
@@ -59,8 +59,12 @@ def create_transforms(image_size: int = 224, crop_scale: float = 1.0):
         if crop_scale < 1.0
         else v2.Resize(image_size)
     )
+    # zoom_out > 1: half the time, shrink the frame onto a canvas up to zoom_out times larger (mean-color fill),
+    # so the model also sees people smaller and farther away. The crop above only ever zooms in.
+    zoom = [v2.RandomZoomOut(fill=(124, 116, 104), side_range=(1.0, zoom_out), p=0.5)] if zoom_out > 1.0 else []
     train_tf = v2.Compose(
         [
+            *zoom,
             resize,
             v2.RandomHorizontalFlip(p=0.5),
             v2.RandomApply(
