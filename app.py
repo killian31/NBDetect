@@ -34,6 +34,7 @@ for split_name in SPLITS:
 INBOX = DATASET_ROOT / "inbox"
 INBOX.mkdir(exist_ok=True)
 TEST_SHARE = 0.25
+GROUP_GAP_S = 120  # clips this close show the same moment and stay in one split
 
 ALLOWED_LABELS = {"biting", "not_biting"}
 CSV_HEADERS = ["filename", "label", "captured_at", "annotated_at"]
@@ -597,11 +598,33 @@ def _clip_state(clip: Path) -> Dict[str, object]:
     }
 
 
-def _next_split() -> str:
-    """Keep about a quarter of the alert clips in test, so evaluation sees clips training didn't."""
-    counts = {s: sum(1 for p in (DATASET_ROOT / s).glob("*") if p.name.split("_")[0] in ("alert", "missed")) for s in ("train", "test")}
-    total = counts["train"] + counts["test"]
-    return "test" if counts["test"] < TEST_SHARE * (total + 1) else "train"
+def _clip_time(name: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(name.split("_", 1)[1], "%Y%m%d_%H%M%S")
+    except (IndexError, ValueError):
+        return None
+
+
+def _has_biting(clip: Path) -> bool:
+    return any(row["label"] == "biting" for row in _load_annotations(clip).values())
+
+
+def _next_split(clip: Path) -> str:
+    """Keep about a quarter of the alert clips in test, so evaluation sees clips training didn't.
+
+    Clips within GROUP_GAP_S of a filed clip show the same moment, so they follow it: otherwise test
+    partly repeats train. A new moment goes to test while its kind (with or without biting frames)
+    has less than TEST_SHARE there, so test keeps biting clips too."""
+    filed = [(s, p) for s in ("train", "test") for p in (DATASET_ROOT / s).glob("*") if p.name.split("_")[0] in ("alert", "missed")]
+    t = _clip_time(clip.name)
+    if t:
+        near = [(abs((pt - t).total_seconds()), s) for s, p in filed if (pt := _clip_time(p.name))]
+        near = [x for x in near if x[0] <= GROUP_GAP_S]
+        if near:
+            return min(near)[1]
+    biting = _has_biting(clip)
+    same = [s for s, p in filed if _has_biting(p) == biting]
+    return "test" if same.count("test") < TEST_SHARE * (len(same) + 1) else "train"
 
 
 def _file_clip(clip: Path, split: str) -> str:
@@ -628,7 +651,7 @@ def review_labels(clip_id: str):
 @app.post("/review/<clip_id>/file")
 def review_file(clip_id: str):
     clip = _clip_dir(clip_id)
-    split = (request.get_json(force=True, silent=True) or {}).get("split") or _next_split()
+    split = (request.get_json(force=True, silent=True) or {}).get("split") or _next_split(clip)
     if split not in ("train", "test") or not _clip_state(clip)["ready"]:
         return jsonify({"error": "Label every frame first."}), 400
     return jsonify({"split": _file_clip(clip, split)})
@@ -639,7 +662,7 @@ def review_file_ready():
     filed = {"train": 0, "test": 0}
     for clip in sorted(INBOX.iterdir()):
         if (clip / "images").is_dir() and _clip_state(clip)["ready"]:
-            filed[_file_clip(clip, _next_split())] += 1
+            filed[_file_clip(clip, _next_split(clip))] += 1
     return jsonify(filed)
 
 
